@@ -1,0 +1,224 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+    <meta charset="UTF-8">
+    <title>3D 재질 탐색기</title>
+    <style>
+        body { margin: 0; overflow: hidden; background: #1a1a1a; color: #eee; font-family: sans-serif; }
+        #ui { position: absolute; top: 15px; left: 15px; width: 300px; background: rgba(20,20,20,0.9); padding: 15px; border-radius: 8px; box-shadow: 0 4px 10px rgba(0,0,0,0.5); z-index: 10; max-height: 90vh; overflow-y: auto; }
+        .control-group { margin-bottom: 15px; }
+        label { display: block; margin-bottom: 5px; color: #ccc; font-size: 13px; font-weight: bold; }
+        select, input[type="file"], input[type="color"] { width: 100%; padding: 6px; border-radius: 4px; border: 1px solid #444; background: #333; color: #fff; box-sizing: border-box; }
+        #gui-container { margin-top: 15px; margin-bottom: 15px; }
+        /* lil-gui가 컨테이너 폭에 맞게 들어가도록 조정 */
+        .lil-gui { --width: 100%; } 
+        #logic-box { position: absolute; bottom: 20px; left: 50%; transform: translateX(-50%); width: 60%; background: rgba(0,0,0,0.8); padding: 20px; border-radius: 8px; border-left: 4px solid #007bff; line-height: 1.6; font-size: 14px; z-index: 10; pointer-events: none; }
+        .reset-btn { width: 100%; background: #d9534f; color: white; border: none; padding: 10px; font-weight: bold; border-radius: 4px; cursor: pointer; }
+        .reset-btn:hover { background: #c9302c; }
+    </style>
+</head>
+<body>
+    <div id="ui">
+        <div class="control-group">
+            <label>💎 재질 프리셋 (12종 퀵세팅)</label>
+            <select id="presetSelect"></select>
+        </div>
+        
+        <div class="control-group">
+            <label>🌍 환경 및 배경 설정</label>
+            <select id="envMode" style="margin-bottom: 5px;">
+                <option value="gradient">기본 하늘/땅 그라데이션</option>
+                <option value="color">단색 (Color Picker)</option>
+                <option value="file">환경맵 파일 업로드 (.hdr, .exr, .jpg)</option>
+            </select>
+            <input type="color" id="bgColor" value="#303030" style="display:none; height:40px;">
+            <input type="file" id="fileInput" accept=".hdr,.exr,.jpg,.png" style="display:none;">
+        </div>
+
+        <hr style="border:0; border-top:1px solid #555;">
+        <label>🔧 개별 물리 수치 조절 (매뉴얼)</label>
+        <div id="gui-container"></div>
+        <button class="reset-btn" id="resetBtn">현재 프리셋 수치로 초기화</button>
+    </div>
+
+    <div id="logic-box">
+        <strong id="logic-title">재질 논리 가이드</strong><br>
+        <span id="logic-text">프리셋을 선택하면 물리 기반 페인팅 가이드가 표시됩니다.</span>
+    </div>
+
+    <script type="importmap">
+        { 
+            "imports": { 
+                "three": "https://unpkg.com/three@0.160.0/build/three.module.js", 
+                "three/addons/": "https://unpkg.com/three@0.160.0/examples/jsm/" 
+            } 
+        }
+    </script>
+
+    <script type="module">
+        import * as THREE from 'three';
+        import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
+        import { RGBELoader } from 'three/addons/loaders/RGBELoader.js';
+        import { EXRLoader } from 'three/addons/loaders/EXRLoader.js';
+        import { GUI } from 'three/addons/libs/lil-gui.module.min.js';
+
+        // 1. 12가지 재질의 물리적 기본값 데이터
+        const PRESETS = {
+            "무광 (Matte)": { color: 0x888888, m: 0, r: 1, t: 0, i: 1.5, s: 0, c: 0, desc: "빛을 사방으로 흩뿌리는 난반사 재질입니다. 부드러운 명암 단계와 반사광 처리가 핵심입니다." },
+            "유광 (Shiny)": { color: 0x444444, m: 0.1, r: 0.15, t: 0, i: 1.5, s: 0, c: 0, desc: "표면이 매끄러워 광원의 하이라이트가 점 형태로 날카롭게 맺힙니다." },
+            "유광 클리어 코트": { color: 0xaa0000, m: 0.1, r: 0.1, t: 0, i: 1.5, s: 0, c: 1, desc: "표면 코팅층과 내부 고유색 층이 분리된 구조입니다. 외곽의 프레넬 반사를 강조하세요." },
+            "포일 (Foil)": { color: 0xcccccc, m: 1, r: 0.4, t: 0, i: 1.5, s: 0, c: 0, desc: "구겨진 금속입니다. 표면의 요철(거칠기)로 인해 주변 환경이 파편화되어 반사됩니다." },
+            "피부 (Skin)": { color: 0xffa07a, m: 0, r: 0.4, t: 0, i: 1.3, s: 0.5, c: 0, desc: "빛이 피부 내부에서 산란(SSS)됩니다. 명암 경계선(Terminator) 부근의 붉은 톤이 특징입니다." },
+            "하드 캔디": { color: 0xdddd00, m: 0.1, r: 0.05, t: 0.3, i: 1.5, s: 0.8, c: 0.5, desc: "표면의 강한 광택(하이라이트)과 내부의 은은한 산란광이 공존하는 매력적인 재질입니다." },
+            "젤리 (Gummy)": { color: 0xff5500, m: 0, r: 0.5, t: 0.5, i: 1.3, s: 1.0, c: 0, desc: "투과율이 매우 높고, 빛이 통과하는 그림자 영역 안쪽이 내부 광으로 인해 채도 높게 빛납니다." },
+            "유리 (Glass)": { color: 0xffffff, m: 0, r: 0, t: 1.0, i: 1.5, s: 0, c: 0, desc: "내부 명암 덩어리가 없고 배경을 굴절시켜 투과합니다. 바닥에 맺히는 빛무리(Caustics)를 그려주세요." },
+            "크롬 (Chrome)": { color: 0xffffff, m: 1, r: 0, t: 0, i: 1.5, s: 0, c: 0, desc: "완벽한 거울입니다. 고유색이 없고 100% 주변 환경 이미지의 왜곡으로만 형태를 띱니다." },
+            "철 (Iron)": { color: 0xaaaaaa, m: 1, r: 0.4, t: 0, i: 1.5, s: 0, c: 0, desc: "가공되지 않은 묵직한 금속으로, 난반사(거칠기)가 어느정도 섞여 하이라이트가 뭉툭하게 퍼집니다." },
+            "녹 (Rust)": { color: 0x8b4513, m: 0.1, r: 0.9, t: 0, i: 1.5, s: 0, c: 0, desc: "산화되어 금속성을 잃고 흙처럼 난반사율이 극도로 높아진 매우 거친 재질입니다." },
+            "반투명체": { color: 0x111111, m: 0.1, r: 0.2, t: 0.2, i: 1.4, s: 0.7, c: 0, desc: "깊은 심연의 SSS 재질입니다. 빛이 깊이 들어가 어둡지만 은은한 투과광을 띱니다." }
+        };
+
+        // 2. 씬 기본 구성
+        const scene = new THREE.Scene();
+        scene.background = new THREE.Color(0x303030); // 초기 배경색
+        
+        const camera = new THREE.PerspectiveCamera(45, window.innerWidth / window.innerHeight, 0.1, 100);
+        camera.position.set(0, 0, 5);
+
+        const renderer = new THREE.WebGLRenderer({ antialias: true });
+        renderer.setSize(window.innerWidth, window.innerHeight);
+        renderer.toneMapping = THREE.ACESFilmicToneMapping;
+        renderer.toneMappingExposure = 1;
+        document.body.appendChild(renderer.domElement);
+
+        const controls = new OrbitControls(camera, renderer.domElement);
+        controls.enableDamping = true;
+
+        // 재질 및 구체 생성
+        const material = new THREE.MeshPhysicalMaterial({ color: 0xffffff });
+        const sphere = new THREE.Mesh(new THREE.SphereGeometry(1.2, 128, 128), material);
+        scene.add(sphere);
+
+        // 조명 구성
+        const ambientLight = new THREE.AmbientLight(0xffffff, 0.4);
+        scene.add(ambientLight);
+        const dirLight = new THREE.DirectionalLight(0xffffff, 2.5);
+        dirLight.position.set(5, 5, 5);
+        scene.add(dirLight);
+
+        // 3. UI 설정 (lil-gui 슬라이더 복구 및 .listen() 적용)
+        const gui = new GUI({ container: document.getElementById('gui-container') });
+        
+        const matParams = { color: 0xffffff }; // 컬러 피커 연동용 임시 객체
+        gui.addColor(matParams, 'color').name('고유색(Base Color)').onChange(v => material.color.setHex(v)).listen();
+        gui.add(material, 'metalness', 0, 1).name('금속성 (Metalness)').listen();
+        gui.add(material, 'roughness', 0, 1).name('거칠기 (Roughness)').listen();
+        gui.add(material, 'clearcoat', 0, 1).name('클리어코트 (Clearcoat)').listen();
+        gui.add(material, 'transmission', 0, 1).name('투명도 (Transmission)').listen();
+        gui.add(material, 'thickness', 0, 5).name('내부산란 두께 (SSS)').listen();
+        gui.add(material, 'ior', 1, 2.5).name('굴절률 (IOR)').listen();
+
+        // 4. 이벤트 바인딩 (프리셋, 초기화)
+        const presetSelect = document.getElementById('presetSelect');
+        Object.keys(PRESETS).forEach(p => {
+            const opt = document.createElement('option');
+            opt.value = p; opt.innerText = p;
+            presetSelect.appendChild(opt);
+        });
+
+        function applyPreset(name) {
+            const p = PRESETS[name];
+            // 수치 변경 시 gui 컨트롤러에도 자동으로 반영됨 (.listen() 덕분)
+            matParams.color = p.color;
+            material.color.setHex(p.color);
+            material.metalness = p.m;
+            material.roughness = p.r;
+            material.transmission = p.t;
+            material.ior = p.i;
+            material.thickness = p.s * 2; // SSS의 시각적 강조를 위해 두께값 매핑
+            material.clearcoat = p.c;
+
+            document.getElementById('logic-title').innerText = `🎨 ${name} 가이드`;
+            document.getElementById('logic-text').innerText = p.desc;
+        }
+
+        presetSelect.addEventListener('change', (e) => applyPreset(e.target.value));
+        
+        // 초기화 버튼: 현재 선택된 드롭다운의 프리셋으로 다시 덮어씌움
+        document.getElementById('resetBtn').addEventListener('click', () => {
+            applyPreset(presetSelect.value);
+        });
+
+        // 5. 환경 맵 설정 로직 (그라데이션/컬러/파일)
+        const envMode = document.getElementById('envMode');
+        const bgColor = document.getElementById('bgColor');
+        const fileInput = document.getElementById('fileInput');
+        let currentEnvTexture = null;
+
+        envMode.addEventListener('change', (e) => {
+            bgColor.style.display = e.target.value === 'color' ? 'block' : 'none';
+            fileInput.style.display = e.target.value === 'file' ? 'block' : 'none';
+            
+            if(e.target.value === 'gradient') {
+                scene.background = new THREE.Color(0x303030); // 씬 배경 기본
+                scene.environment = null; // 환경 반사 초기화 (내부 기본 조명만 사용)
+            } else if (e.target.value === 'color') {
+                const col = new THREE.Color(bgColor.value);
+                scene.background = col;
+                scene.environment = null;
+            } else if (e.target.value === 'file' && currentEnvTexture) {
+                scene.background = currentEnvTexture;
+                scene.environment = currentEnvTexture;
+            }
+        });
+
+        bgColor.addEventListener('input', (e) => {
+            if(envMode.value === 'color') {
+                scene.background = new THREE.Color(e.target.value);
+            }
+        });
+
+        fileInput.addEventListener('change', (e) => {
+            const file = e.target.files[0];
+            if (!file) return;
+            
+            const url = URL.createObjectURL(file);
+            const ext = file.name.split('.').pop().toLowerCase();
+
+            const onLoad = (texture) => {
+                texture.mapping = THREE.EquirectangularReflectionMapping;
+                currentEnvTexture = texture;
+                scene.background = texture;
+                scene.environment = texture;
+                URL.revokeObjectURL(url);
+            };
+
+            if (ext === 'hdr') new RGBELoader().load(url, onLoad);
+            else if (ext === 'exr') new EXRLoader().load(url, onLoad);
+            else {
+                new THREE.TextureLoader().load(url, (tex) => {
+                    tex.colorSpace = THREE.SRGBColorSpace;
+                    onLoad(tex);
+                });
+            }
+        });
+
+        // 6. 렌더링 루프 및 반응형
+        function animate() {
+            requestAnimationFrame(animate);
+            controls.update();
+            renderer.render(scene, camera);
+        }
+
+        window.addEventListener('resize', () => {
+            camera.aspect = window.innerWidth / window.innerHeight;
+            camera.updateProjectionMatrix();
+            renderer.setSize(window.innerWidth, window.innerHeight);
+        });
+
+        // 초기 시작 시 기본 프리셋 적용
+        applyPreset("무광 (Matte)");
+        animate();
+    </script>
+</body>
+</html>
